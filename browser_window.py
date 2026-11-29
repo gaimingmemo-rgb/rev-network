@@ -788,7 +788,9 @@ class ImperialBrowserWindow(QMainWindow):
         self.rev_id_btn = QPushButton("👤 SIGN IN", self)
         self.rev_id_btn.setObjectName("RevIDHeaderBtn")
         self.rev_id_btn.setToolTip("Sign in to Revision ID — syncs with website & all Revision apps")
-        self.rev_id_btn.clicked.connect(self.open_rev_id_dialog)
+        self.rev_id_btn.clicked.connect(self._rev_id_btn_clicked)
+        self.rev_id_btn.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.rev_id_btn.customContextMenuRequested.connect(self._rev_id_context_menu)
         self.rev_id_btn.setStyleSheet("""
             QPushButton#RevIDHeaderBtn {
                 background: rgba(255,30,56,0.18);
@@ -1031,6 +1033,70 @@ class ImperialBrowserWindow(QMainWindow):
                     """)
         except Exception:
             pass
+
+    def _rev_id_btn_clicked(self):
+        """Left-click: open login dialog if not signed in, else show sign-out prompt."""
+        session_path = DATA_DIR / "rev_session.json"
+        if session_path.exists():
+            try:
+                session = json.loads(session_path.read_text(encoding="utf-8"))
+                if session.get("username"):
+                    # Already signed in — ask if they want to sign out
+                    from PySide6.QtWidgets import QMessageBox
+                    result = QMessageBox.question(
+                        self, "Revision ID",
+                        f"Signed in as {session['username']}.\n\nSign out?",
+                        QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
+                    )
+                    if result == QMessageBox.StandardButton.Yes:
+                        self.sign_out_rev_id()
+                    return
+            except Exception:
+                pass
+        self.open_rev_id_dialog()
+
+    def _rev_id_context_menu(self, pos):
+        """Right-click context menu on the Revision ID button."""
+        from PySide6.QtWidgets import QMenu
+        menu = QMenu(self)
+        session_path = DATA_DIR / "rev_session.json"
+        signed_in = False
+        try:
+            if session_path.exists():
+                s = json.loads(session_path.read_text(encoding="utf-8"))
+                signed_in = bool(s.get("username"))
+        except Exception:
+            pass
+
+        if signed_in:
+            signout_act = menu.addAction("↩  Sign Out of Revision ID")
+            signout_act.triggered.connect(self.sign_out_rev_id)
+        else:
+            signin_act = menu.addAction("⚡  Sign In / Create Account")
+            signin_act.triggered.connect(self.open_rev_id_dialog)
+
+        menu.exec(self.rev_id_btn.mapToGlobal(pos))
+
+    def sign_out_rev_id(self):
+        """Clear the saved session and reset the toolbar button."""
+        session_path = DATA_DIR / "rev_session.json"
+        try:
+            if session_path.exists():
+                session_path.unlink()
+        except Exception:
+            pass
+        self.rev_id_btn.setText("👤 SIGN IN")
+        self.rev_id_btn.setStyleSheet("""
+            QPushButton#RevIDHeaderBtn {
+                background: rgba(255,30,56,0.18);
+                border: 1px solid rgba(255,30,56,0.4);
+                color: #ff1e38; border-radius: 6px;
+                padding: 4px 10px; font-weight: 700; font-size: 11px;
+            }
+            QPushButton#RevIDHeaderBtn:hover {
+                background: rgba(255,30,56,0.32);
+            }
+        """)
 
     def execute_google_flow(self, flow_type):
         """

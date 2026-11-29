@@ -1,12 +1,16 @@
 import os
 import sys
 import re
+import json
+import hashlib
 import urllib.parse
+import urllib.request
 from pathlib import Path
 from PySide6.QtWidgets import (
     QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QLabel,
     QLineEdit, QPushButton, QToolButton, QProgressBar, QDialog,
-    QListWidget, QListWidgetItem, QCheckBox, QMessageBox, QComboBox
+    QListWidget, QListWidgetItem, QCheckBox, QMessageBox, QComboBox,
+    QStackedWidget, QFormLayout
 )
 from PySide6.QtCore import Qt, QUrl, QPoint, QSize, QTimer
 from PySide6.QtGui import QIcon, QPixmap, QAction, QKeySequence, QShortcut, QDesktopServices
@@ -23,6 +27,222 @@ from virus_scanner import virus_scanner
 from adblocker import adblocker
 from web_engine import NEW_TAB_URL, COMMUNITY_URL
 from settings_dialog import ImperialSettingsDialog
+
+# Shared Revision ID origin server
+REVISION_ORIGIN = "http://127.0.0.1:8000"
+
+# ═══════════════════════════════════════════════════════════════════════════════
+#  Dialog: Revision ID Login / Sign Up  (shared users.json with website)
+# ═══════════════════════════════════════════════════════════════════════════════
+
+class RevisionIDDialog(QDialog):
+    """Native sign-in / sign-up dialog that talks to the same Origin Server
+    (server.py / users.json) used by the Revision website.  Any account created
+    here works on the website and vice-versa."""
+
+    BUTTON_STYLE = """
+        QPushButton {
+            background: qlineargradient(x1:0,y1:0,x2:1,y2:1,stop:0 #ff1e38, stop:1 #c0001a);
+            color: #fff; border: none; border-radius: 8px;
+            padding: 10px 0; font-size: 13px; font-weight: 900;
+            letter-spacing: 2px;
+        }
+        QPushButton:hover { background: #ff3350; }
+        QPushButton:pressed { background: #a00013; }
+    """
+    SECONDARY_BTN = """
+        QPushButton {
+            background: qlineargradient(x1:0,y1:0,x2:1,y2:1,stop:0 #00b4d8, stop:1 #0077b6);
+            color: #fff; border: none; border-radius: 8px;
+            padding: 10px 0; font-size: 13px; font-weight: 900;
+            letter-spacing: 2px;
+        }
+        QPushButton:hover { background: #00c8f0; }
+    """
+    INPUT_STYLE = """
+        QLineEdit {
+            background: rgba(255,255,255,0.05);
+            border: 1px solid rgba(255,255,255,0.12);
+            border-radius: 8px; padding: 9px 12px;
+            color: #fff; font-size: 13px;
+        }
+        QLineEdit:focus { border-color: #ff1e38; }
+    """
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("REVISION ID — ECOSYSTEM SSO")
+        self.setFixedSize(420, 480)
+        self.setStyleSheet("""
+            QDialog { background: #0d0d0d; border: 1px solid rgba(255,30,56,0.4); border-radius: 16px; }
+            QLabel { color: #ccc; font-family: 'Segoe UI', sans-serif; }
+        """)
+        self._build_ui()
+
+    def _build_ui(self):
+        root = QVBoxLayout(self)
+        root.setContentsMargins(28, 24, 28, 24)
+        root.setSpacing(0)
+
+        # Header
+        icon_lbl = QLabel("⚡", self)
+        icon_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        icon_lbl.setStyleSheet("font-size: 32px;")
+        root.addWidget(icon_lbl)
+
+        title_lbl = QLabel("REVISION ID", self)
+        title_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        title_lbl.setStyleSheet("font-size:16px;font-weight:900;color:#fff;letter-spacing:3px;margin-top:4px;")
+        root.addWidget(title_lbl)
+
+        sub_lbl = QLabel("UNIFIED ECOSYSTEM SSO", self)
+        sub_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        sub_lbl.setStyleSheet("font-size:9px;color:#555;letter-spacing:2px;margin-bottom:16px;font-family:monospace;")
+        root.addWidget(sub_lbl)
+
+        # Tab buttons
+        tab_row = QHBoxLayout()
+        tab_row.setSpacing(0)
+        self.btn_login_tab  = QPushButton("SIGN IN", self)
+        self.btn_signup_tab = QPushButton("CREATE ACCOUNT", self)
+        for b in (self.btn_login_tab, self.btn_signup_tab):
+            b.setStyleSheet("QPushButton{background:none;border:none;border-bottom:2px solid transparent;padding:8px;color:#555;font-weight:900;font-size:11px;letter-spacing:1px;}")
+            b.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_login_tab.clicked.connect(lambda: self._show_panel("login"))
+        self.btn_signup_tab.clicked.connect(lambda: self._show_panel("signup"))
+        tab_row.addWidget(self.btn_login_tab)
+        tab_row.addWidget(self.btn_signup_tab)
+        root.addLayout(tab_row)
+
+        separator = QWidget(self)
+        separator.setFixedHeight(1)
+        separator.setStyleSheet("background:rgba(255,255,255,0.08);")
+        root.addWidget(separator)
+        root.addSpacing(16)
+
+        # Stacked panels
+        self.stack = QStackedWidget(self)
+        root.addWidget(self.stack)
+
+        # --- Login panel ---
+        login_panel = QWidget()
+        lp = QVBoxLayout(login_panel)
+        lp.setSpacing(10)
+        self.login_user = QLineEdit(); self.login_user.setPlaceholderText("Callsign")
+        self.login_user.setStyleSheet(self.INPUT_STYLE)
+        self.login_pass = QLineEdit(); self.login_pass.setPlaceholderText("Password")
+        self.login_pass.setEchoMode(QLineEdit.EchoMode.Password)
+        self.login_pass.setStyleSheet(self.INPUT_STYLE)
+        self.login_pass.returnPressed.connect(self._do_login)
+        self.login_err = QLabel(""); self.login_err.setStyleSheet("color:#ff1e38;font-size:11px;font-family:monospace;")
+        btn_login = QPushButton("⚡  SIGN IN TO REVISION ID"); btn_login.setStyleSheet(self.BUTTON_STYLE)
+        btn_login.clicked.connect(self._do_login)
+        for w in (self.login_user, self.login_pass, self.login_err, btn_login):
+            lp.addWidget(w)
+        self.stack.addWidget(login_panel)
+
+        # --- Signup panel ---
+        signup_panel = QWidget()
+        sp = QVBoxLayout(signup_panel)
+        sp.setSpacing(10)
+        self.reg_user = QLineEdit(); self.reg_user.setPlaceholderText("Pick a unique callsign (3–20 chars)")
+        self.reg_user.setStyleSheet(self.INPUT_STYLE)
+        self.reg_pass = QLineEdit(); self.reg_pass.setPlaceholderText("Password (min 4 chars)")
+        self.reg_pass.setEchoMode(QLineEdit.EchoMode.Password)
+        self.reg_pass.setStyleSheet(self.INPUT_STYLE)
+        self.reg_pass.returnPressed.connect(self._do_signup)
+        self.reg_err = QLabel(""); self.reg_err.setStyleSheet("color:#ff1e38;font-size:11px;font-family:monospace;")
+        note = QLabel("Once claimed, your callsign is yours forever.")
+        note.setStyleSheet("color:#444;font-size:10px;font-family:monospace;")
+        btn_signup = QPushButton("🚀  CREATE REVISION ID ACCOUNT"); btn_signup.setStyleSheet(self.SECONDARY_BTN)
+        btn_signup.clicked.connect(self._do_signup)
+        for w in (self.reg_user, self.reg_pass, note, self.reg_err, btn_signup):
+            sp.addWidget(w)
+        self.stack.addWidget(signup_panel)
+
+        # Footer
+        root.addSpacing(12)
+        footer = QLabel("Works across the website, Revision-Web browser,\nand all Revision apps.")
+        footer.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        footer.setStyleSheet("color:#333;font-size:10px;font-family:monospace;")
+        root.addWidget(footer)
+
+        self._show_panel("login")
+
+    def _show_panel(self, name):
+        if name == "login":
+            self.stack.setCurrentIndex(0)
+            self.btn_login_tab.setStyleSheet(self.btn_login_tab.styleSheet().replace("color:#555","color:#ff1e38").replace("border-bottom:2px solid transparent","border-bottom:2px solid #ff1e38"))
+            self.btn_signup_tab.setStyleSheet(self.btn_signup_tab.styleSheet().replace("color:#ff1e38","color:#555").replace("border-bottom:2px solid #ff1e38","border-bottom:2px solid transparent"))
+        else:
+            self.stack.setCurrentIndex(1)
+            self.btn_signup_tab.setStyleSheet(self.btn_signup_tab.styleSheet().replace("color:#555","color:#00b4d8").replace("border-bottom:2px solid transparent","border-bottom:2px solid #00b4d8"))
+            self.btn_login_tab.setStyleSheet(self.btn_login_tab.styleSheet().replace("color:#ff1e38","color:#555").replace("border-bottom:2px solid #ff1e38","border-bottom:2px solid transparent"))
+
+    def _post(self, endpoint, payload):
+        """POST JSON to the Origin Server and return the parsed response dict."""
+        url = f"{REVISION_ORIGIN}{endpoint}"
+        body = json.dumps(payload).encode()
+        req = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json"}, method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=5) as r:
+                return json.loads(r.read().decode()), r.status
+        except urllib.error.HTTPError as e:
+            try:
+                return json.loads(e.read().decode()), e.code
+            except Exception:
+                return {"error": f"HTTP {e.code}"}, e.code
+        except Exception as ex:
+            return {"error": str(ex)}, 0
+
+    def _do_login(self):
+        user = self.login_user.text().strip()
+        pwd  = self.login_pass.text().strip()
+        if not user or not pwd:
+            self.login_err.setText("Enter callsign and password.")
+            return
+        self.login_err.setText("Authenticating...")
+        data, status = self._post("/api/login", {"username": user, "password": pwd})
+        if data.get("success"):
+            self._on_success(data)
+        else:
+            self.login_err.setText(data.get("error", "Login failed."))
+
+    def _do_signup(self):
+        user = self.reg_user.text().strip()
+        pwd  = self.reg_pass.text().strip()
+        if not user or not pwd:
+            self.reg_err.setText("Enter a callsign and password.")
+            return
+        self.reg_err.setText("Registering...")
+        data, status = self._post("/api/register", {"username": user, "password": pwd})
+        if data.get("success"):
+            # Auto-login
+            login_data, _ = self._post("/api/login", {"username": user, "password": pwd})
+            if login_data.get("success"):
+                self._on_success(login_data)
+            else:
+                self.reg_err.setText("Registered! Now sign in.")
+                self._show_panel("login")
+        else:
+            self.reg_err.setText(data.get("error", "Registration failed."))
+
+    def _on_success(self, data):
+        """Store session and close."""
+        session_path = DATA_DIR / "rev_session.json"
+        session = {
+            "username": data["username"],
+            "is_admin": data.get("is_admin", False),
+            "admin_key": data.get("admin_key", ""),
+            "rank": data.get("rank", "INITIATE // LVL 1"),
+        }
+        try:
+            session_path.write_text(json.dumps(session, indent=2), encoding="utf-8")
+        except Exception:
+            pass
+        self.accept()
+        if self.parent():
+            self.parent()._on_rev_id_login(data)
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -564,6 +784,24 @@ class ImperialBrowserWindow(QMainWindow):
         google_btn.clicked.connect(self.open_google_auth)
         title_layout.addWidget(google_btn)
 
+        # Revision ID SSO Button — shared user DB with website
+        self.rev_id_btn = QPushButton("👤 SIGN IN", self)
+        self.rev_id_btn.setObjectName("RevIDHeaderBtn")
+        self.rev_id_btn.setToolTip("Sign in to Revision ID — syncs with website & all Revision apps")
+        self.rev_id_btn.clicked.connect(self.open_rev_id_dialog)
+        self.rev_id_btn.setStyleSheet("""
+            QPushButton#RevIDHeaderBtn {
+                background: rgba(255,30,56,0.18);
+                border: 1px solid rgba(255,30,56,0.5);
+                color: #ff6b7a; border-radius: 6px;
+                padding: 4px 10px; font-weight: 900; font-size: 11px;
+            }
+            QPushButton#RevIDHeaderBtn:hover { background: rgba(255,30,56,0.35); color: #fff; }
+        """)
+        title_layout.addWidget(self.rev_id_btn)
+        # Restore saved session on launch
+        self._restore_rev_session()
+
         self.telemetry_label = QLabel("RAM: CALCULATING... | REV NODE: ACTIVE")
         self.telemetry_label.setObjectName("TitleBarTelemetry")
         title_layout.addWidget(self.telemetry_label)
@@ -742,6 +980,57 @@ class ImperialBrowserWindow(QMainWindow):
         """Opens Imperial Google Authentication Gateway."""
         dlg = GoogleAuthDialog(self, callback=self.execute_google_flow)
         dlg.exec()
+
+    # ─── Revision ID SSO ──────────────────────────────────────────────────
+
+    def open_rev_id_dialog(self):
+        """Open the Revision ID login/signup dialog."""
+        dlg = RevisionIDDialog(self)
+        dlg.exec()
+
+    def _on_rev_id_login(self, data: dict):
+        """Called by RevisionIDDialog after a successful sign-in."""
+        username = data.get("username", "Pilot")
+        is_admin = data.get("is_admin", False)
+        # Update the toolbar button to show the logged-in name
+        label = f"⚡ {username}" if is_admin else f"👤 {username}"
+        self.rev_id_btn.setText(label)
+        # Show admin styling for ZarTo
+        if is_admin:
+            self.rev_id_btn.setStyleSheet("""
+                QPushButton#RevIDHeaderBtn {
+                    background: qlineargradient(x1:0,y1:0,x2:1,y2:1,stop:0 #ff1e38,stop:1 #c0001a);
+                    border: none; color: #fff; border-radius: 6px;
+                    padding: 4px 10px; font-weight: 900; font-size: 11px;
+                }
+            """)
+        QMessageBox.information(
+            self, "Revision ID",
+            f"✓ Signed in as {username}\n{'OVERLORD clearance active.' if is_admin else 'Rev Pilot profile loaded.'}"
+        )
+
+    def _restore_rev_session(self):
+        """Restore a saved Revision ID session on launch."""
+        session_path = DATA_DIR / "rev_session.json"
+        if not session_path.exists():
+            return
+        try:
+            session = json.loads(session_path.read_text(encoding="utf-8"))
+            username = session.get("username", "")
+            is_admin = session.get("is_admin", False)
+            if username:
+                label = f"⚡ {username}" if is_admin else f"👤 {username}"
+                self.rev_id_btn.setText(label)
+                if is_admin:
+                    self.rev_id_btn.setStyleSheet("""
+                        QPushButton#RevIDHeaderBtn {
+                            background: qlineargradient(x1:0,y1:0,x2:1,y2:1,stop:0 #ff1e38,stop:1 #c0001a);
+                            border: none; color: #fff; border-radius: 6px;
+                            padding: 4px 10px; font-weight: 900; font-size: 11px;
+                        }
+                    """)
+        except Exception:
+            pass
 
     def execute_google_flow(self, flow_type):
         """
